@@ -187,7 +187,8 @@ fn meta_pattern_miner_ignores_dissimilar_decisions() {
 #[test]
 fn hebbian_repeated_co_activation_strengthens_connection() {
     // Build a graph with a co-occurrence edge between two nodes.
-    // Initial weight 0.01 (well below the Hebbian equilibrium of η/λ ≈ 4.0).
+    // Initial weight 0.01 (well below the Hebbian stationary point η/(1-λ) = 4.0,
+    // capped by WEIGHT_CAP = 2.0).
     let nodes = vec![
         mk("redis", "redis caching layer"),
         mk("performance", "application performance metrics"),
@@ -217,6 +218,46 @@ fn hebbian_repeated_co_activation_strengthens_connection() {
     assert!(
         final_weight > initial_weight,
         "co-active nodes should strengthen: {final_weight} > {initial_weight}"
+    );
+}
+
+#[test]
+fn hebbian_reinforces_from_schema_default_seed() {
+    // Regression guard for the `(1 - lambda)` recurrence bug.
+    //
+    // The SQLite schema creates co-occurrence edges with `weight REAL NOT NULL
+    // DEFAULT 0.2` (migrate.rs / store/mod.rs). Under the old recurrence
+    // `w' = (1-λ)·w + η` with λ=0.995 / η=0.02 the stationary point was
+    // η/λ ≈ 0.0201, so a *single* co-activation collapsed a 0.2 edge to
+    // 0.005·0.2 + 0.02 = 0.021 (a 10x decrease) and WEIGHT_CAP was unreachable
+    // dead code. The old tests seeded weights below 0.0201, which is why they
+    // still observed "growth".
+    let nodes = vec![
+        mk("redis", "redis caching layer"),
+        mk("performance", "application performance metrics"),
+    ];
+    let edges = vec![edge("redis", "performance", Relation::CoOccurrence, 0.2)];
+    let mut graph = CausalGraph::build(&nodes, &edges);
+
+    let initial = graph.edge_raw_weight(0);
+    graph.hebbian_update(&[0, 1], 0.995, 0.02);
+    let after_one = graph.edge_raw_weight(0);
+    assert!(
+        after_one > initial,
+        "one co-activation must reinforce a schema-default 0.2 edge, not collapse \
+         it: {after_one} > {initial}"
+    );
+
+    // Repeated co-activation must approach WEIGHT_CAP (2.0) instead of stalling
+    // at the old stationary point η/λ ≈ 0.0201. (η/(1-λ) = 4.0, so the cap is
+    // reached after ≈130 updates.)
+    for _ in 0..2_000 {
+        graph.hebbian_update(&[0, 1], 0.995, 0.02);
+    }
+    let saturated = graph.edge_raw_weight(0);
+    assert!(
+        saturated > 1.5,
+        "repeated co-activation should climb toward WEIGHT_CAP (2.0), got {saturated}"
     );
 }
 
