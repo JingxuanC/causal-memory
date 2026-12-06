@@ -18,6 +18,7 @@ fn mk(id: &str, text: &str) -> NodeData {
         replay_count: 0,
         last_activated: 0,
         task_tag: None,
+        scope: None,
     }
 }
 
@@ -66,8 +67,14 @@ fn meta_pattern_miner_detects_repeated_decisions() {
     let report = miner.mine().unwrap();
 
     println!("\n=== Meta-Edge Pattern Mining ===");
-    println!("  repeated: {}, similar_to: {}", report.repeated, report.similar_to);
-    println!("  skipped_self: {}, skipped_short: {}", report.skipped_self, report.skipped_short);
+    println!(
+        "  repeated: {}, similar_to: {}",
+        report.repeated, report.similar_to
+    );
+    println!(
+        "  skipped_self: {}, skipped_short: {}",
+        report.skipped_self, report.skipped_short
+    );
 
     // The miner should detect that these two decisions are similar
     assert!(
@@ -108,22 +115,22 @@ fn meta_pattern_miner_dry_run_writes_nothing() {
     // Check no meta edges were written
     let store_meta_count = store
         .with_conn(|c| {
-            Ok(c.query_row(
-                "SELECT COUNT(*) FROM meta_causal_edges",
-                [],
-                |r| r.get::<_, i64>(0),
-            )?)
+            Ok(
+                c.query_row("SELECT COUNT(*) FROM meta_causal_edges", [], |r| {
+                    r.get::<_, i64>(0)
+                })?,
+            )
         })
         .unwrap();
 
     println!("\n=== Dry Run ===");
-    println!("  detected: {} repeated, {} similar", dry.repeated, dry.similar_to);
+    println!(
+        "  detected: {} repeated, {} similar",
+        dry.repeated, dry.similar_to
+    );
     println!("  meta edges in DB: {store_meta_count}");
 
-    assert_eq!(
-        store_meta_count, 0,
-        "dry run must not write meta edges"
-    );
+    assert_eq!(store_meta_count, 0, "dry run must not write meta edges");
     assert!(
         dry.repeated > 0 || dry.similar_to > 0,
         "dry run should still detect patterns"
@@ -160,7 +167,10 @@ fn meta_pattern_miner_ignores_dissimilar_decisions() {
     let report = miner.mine().unwrap();
 
     println!("\n=== Dissimilar Decisions ===");
-    println!("  repeated: {}, similar_to: {}", report.repeated, report.similar_to);
+    println!(
+        "  repeated: {}, similar_to: {}",
+        report.repeated, report.similar_to
+    );
 
     // Should NOT detect any pattern between nginx and pottery
     assert_eq!(
@@ -177,7 +187,8 @@ fn meta_pattern_miner_ignores_dissimilar_decisions() {
 #[test]
 fn hebbian_repeated_co_activation_strengthens_connection() {
     // Build a graph with a co-occurrence edge between two nodes.
-    // Initial weight 0.01 (well below the Hebbian equilibrium of η/λ ≈ 4.0).
+    // Initial weight 0.01 (well below the Hebbian stationary point η/(1-λ) = 4.0,
+    // capped by WEIGHT_CAP = 2.0).
     let nodes = vec![
         mk("redis", "redis caching layer"),
         mk("performance", "application performance metrics"),
@@ -211,14 +222,52 @@ fn hebbian_repeated_co_activation_strengthens_connection() {
 }
 
 #[test]
+fn hebbian_reinforces_from_schema_default_seed() {
+    // Regression guard for the `(1 - lambda)` recurrence bug.
+    //
+    // The SQLite schema creates co-occurrence edges with `weight REAL NOT NULL
+    // DEFAULT 0.2` (migrate.rs / store/mod.rs). Under the old recurrence
+    // `w' = (1-λ)·w + η` with λ=0.995 / η=0.02 the stationary point was
+    // η/λ ≈ 0.0201, so a *single* co-activation collapsed a 0.2 edge to
+    // 0.005·0.2 + 0.02 = 0.021 (a 10x decrease) and WEIGHT_CAP was unreachable
+    // dead code. The old tests seeded weights below 0.0201, which is why they
+    // still observed "growth".
+    let nodes = vec![
+        mk("redis", "redis caching layer"),
+        mk("performance", "application performance metrics"),
+    ];
+    let edges = vec![edge("redis", "performance", Relation::CoOccurrence, 0.2)];
+    let mut graph = CausalGraph::build(&nodes, &edges);
+
+    let initial = graph.edge_raw_weight(0);
+    graph.hebbian_update(&[0, 1], 0.995, 0.02);
+    let after_one = graph.edge_raw_weight(0);
+    assert!(
+        after_one > initial,
+        "one co-activation must reinforce a schema-default 0.2 edge, not collapse \
+         it: {after_one} > {initial}"
+    );
+
+    // Repeated co-activation must approach WEIGHT_CAP (2.0) instead of stalling
+    // at the old stationary point η/λ ≈ 0.0201. (η/(1-λ) = 4.0, so the cap is
+    // reached after ≈130 updates.)
+    for _ in 0..2_000 {
+        graph.hebbian_update(&[0, 1], 0.995, 0.02);
+    }
+    let saturated = graph.edge_raw_weight(0);
+    assert!(
+        saturated > 1.5,
+        "repeated co-activation should climb toward WEIGHT_CAP (2.0), got {saturated}"
+    );
+}
+
+#[test]
 fn hebbian_non_co_active_decays() {
     let nodes = vec![
         mk("redis", "redis caching layer"),
         mk("performance", "application performance metrics"),
     ];
-    let edges = vec![
-        edge("redis", "performance", Relation::CoOccurrence, 0.05),
-    ];
+    let edges = vec![edge("redis", "performance", Relation::CoOccurrence, 0.05)];
     let mut graph = CausalGraph::build(&nodes, &edges);
 
     let edge_idx = 0;
@@ -318,8 +367,12 @@ fn intervention_forward_predicts_consequences() {
     }
 
     // Should predict: crash (caused), fast_merge (enabled), tech_debt (caused)
-    let predicts_crash = results.iter().any(|r| r.text.contains("crash") && r.activation > 0.0);
-    let predicts_fast = results.iter().any(|r| r.text.contains("faster") && r.activation > 0.0);
+    let predicts_crash = results
+        .iter()
+        .any(|r| r.text.contains("crash") && r.activation > 0.0);
+    let predicts_fast = results
+        .iter()
+        .any(|r| r.text.contains("faster") && r.activation > 0.0);
 
     assert!(predicts_crash, "should predict crash as a consequence");
     assert!(
@@ -429,16 +482,26 @@ fn advanced_dynamics_summary() {
     let tests: Vec<(&str, fn())> = vec![
         ("meta_pattern_mining", || {
             let store = CausalStore::open_in_memory().unwrap();
-            store.record_decision(
-                "deployed without running tests to production",
-                "production crash with errors",
-                "caused", Some("inc1"), 0.9, "test",
-            ).unwrap();
-            store.record_decision(
-                "deployed without running tests to staging",
-                "staging crash with errors",
-                "caused", Some("inc2"), 0.85, "test",
-            ).unwrap();
+            store
+                .record_decision(
+                    "deployed without running tests to production",
+                    "production crash with errors",
+                    "caused",
+                    Some("inc1"),
+                    0.9,
+                    "test",
+                )
+                .unwrap();
+            store
+                .record_decision(
+                    "deployed without running tests to staging",
+                    "staging crash with errors",
+                    "caused",
+                    Some("inc2"),
+                    0.85,
+                    "test",
+                )
+                .unwrap();
             let miner = PatternMiner::new(&store, MinerConfig::default());
             let r = miner.mine().unwrap();
             assert!(r.repeated > 0 || r.similar_to > 0);
