@@ -1021,8 +1021,20 @@ impl CausalGraph {
     // ─── P2: Hebbian co-occurrence weight update ──────────────────────────
 
     /// Update Hebbian co-occurrence edge weights based on the current
-    /// activation set (HeLa-Mem formula 1): w(t+1) = (1-λ)·w(t) + η·𝕀(co-active).
-    /// λ=0.995 (decay), η=0.02 (reinforcement). Called after each retrieval.
+    /// activation set (HeLa-Mem formula 1): w(t+1) = λ·w(t) + η·𝕀(co-active).
+    ///
+    /// `lambda` is the *retention* factor (λ=0.995 → an edge keeps 99.5% of its
+    /// weight per retrieval) and `eta` is the reinforcement increment
+    /// (η=0.02). The stationary point of the co-active recurrence is
+    /// η/(1-λ) = 4.0, so a repeatedly co-activated edge climbs towards
+    /// `WEIGHT_CAP`; an edge that stops being co-activated decays
+    /// geometrically towards zero.
+    ///
+    /// NOTE: an earlier revision used `(1.0 - lambda)` here, which made the
+    /// retention factor 0.005 and the stationary point η/λ ≈ 0.0201 — every
+    /// co-occurrence edge therefore collapsed to ~0.02 within two updates and
+    /// the `WEIGHT_CAP` ceiling was unreachable (dead code). The tests masked
+    /// it because they seeded weights below that (wrong) stationary point.
     pub fn hebbian_update(&mut self, active_nodes: &[u32], lambda: f32, eta: f32) {
         let active_set: std::collections::HashSet<u32> = active_nodes.iter().copied().collect();
         for edge_idx in 0..self.edge_relations.len() {
@@ -1034,7 +1046,7 @@ impl CausalGraph {
             let co_active =
                 active_set.contains(&(from as u32)) && active_set.contains(&self.col_idx[edge_idx]);
             let old_w = self.raw_weights[edge_idx];
-            let new_w = (1.0 - lambda) * old_w + if co_active { eta } else { 0.0 };
+            let new_w = lambda * old_w + if co_active { eta } else { 0.0 };
             let new_w = new_w.min(WEIGHT_CAP);
             self.raw_weights[edge_idx] = new_w;
             self.values[edge_idx] = new_w * Relation::CoOccurrence.spread_coeff();
